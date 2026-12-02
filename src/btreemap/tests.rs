@@ -3447,7 +3447,7 @@ fn insert_many_coalesces_in_either_direction() {
 /// and cascades the split upwards, so it is worth asserting the shape itself: a mislinked
 /// child or a stale index shows up here at the node it broke, rather than downstream as a
 /// missing key.
-fn assert_btree_invariants<K, V, M>(map: &BTreeMap<K, V, M>, ctx: &str)
+pub(super) fn assert_btree_invariants<K, V, M>(map: &BTreeMap<K, V, M>, ctx: &str)
 where
     K: Storable + Ord + Clone + std::fmt::Debug,
     V: Storable,
@@ -4365,4 +4365,59 @@ fn remove_many_stress_v1_layouts() {
             },
         );
     }
+}
+
+#[test]
+fn remove_range_of_a_range_that_ends_before_it_starts_removes_nothing() {
+    let mut map: BTreeMap<u64, u64, _> = BTreeMap::new(make_memory());
+    map.insert_many((0..1_000).map(|i| (i, i)));
+
+    assert_eq!(
+        map.remove_range(
+            (
+                std::ops::Bound::Included(500),
+                std::ops::Bound::Included(300)
+            ),
+            u64::MAX
+        ),
+        0
+    );
+    assert_eq!(
+        map.remove_range(
+            (
+                std::ops::Bound::Excluded(500),
+                std::ops::Bound::Excluded(500)
+            ),
+            u64::MAX
+        ),
+        0
+    );
+    assert_eq!(
+        map.remove_range(
+            (
+                std::ops::Bound::Excluded(500),
+                std::ops::Bound::Included(499)
+            ),
+            u64::MAX
+        ),
+        0
+    );
+    assert_eq!(
+        map.remove_range(
+            (
+                std::ops::Bound::Included(500),
+                std::ops::Bound::Excluded(500)
+            ),
+            u64::MAX
+        ),
+        0
+    );
+    assert_eq!(map.remove_range(0..1_000, 0), 0);
+
+    assert_btree_invariants(&map, "untouched");
+    assert_eq!(map.len(), 1_000);
+    assert_eq!(
+        collect_entry(map.iter()),
+        (0..1_000).map(|i| (i, i)).collect::<Vec<_>>()
+    );
 }

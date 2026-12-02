@@ -101,7 +101,8 @@ where
     /// map. That key is either in the held leaf or the separator just above it: the leaf's
     /// keys go together, up to `max` and the end of the range, and a separator goes on its
     /// own. A leaf whose upper bound is still in the range holds nothing beyond its end, so
-    /// its keys are dropped without being read.
+    /// its keys are dropped without being compared against it, and of a leaf the run starts
+    /// at the front of, only the first key is read.
     pub(super) fn remove_range_step(&mut self, start: &K, end: Bound<&K>, max: u64) -> u64 {
         let within_end = |key: &K| match end {
             Bound::Included(end) => key <= end,

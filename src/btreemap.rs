@@ -1420,11 +1420,11 @@ where
     ///
     /// This is [`remove_many`](Self::remove_many) without the keys to name: the map finds
     /// them as it goes, from where the batch already is. The run of keys a leaf holds goes
-    /// in one step rather than one search per key, and a leaf whose every key is in the
-    /// range has them dropped without reading them, so the keys are read only at the two
-    /// ends of the range. Clearing a range therefore costs about what reading it would,
-    /// where collecting its keys and then removing them costs both. The values removed are
-    /// never read.
+    /// in one step rather than one search per key. A leaf whose upper bound is still in the
+    /// range has its keys dropped after reading only its first, which says where the run
+    /// starts; only at the end of the range is each key compared against it. Collecting the
+    /// keys first and then removing them reads every key twice. The values removed are never
+    /// read.
     ///
     /// A range that starts at an included key needs nothing more. One that starts at an
     /// excluded key, or is unbounded below, first looks up its first key.

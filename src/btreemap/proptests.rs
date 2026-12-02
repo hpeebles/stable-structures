@@ -1,7 +1,7 @@
 use crate::btreemap::entry::Entry;
 use crate::{
     btreemap::{
-        tests::{b, make_memory, run_btree_test},
+        tests::{assert_btree_invariants, b, make_memory, run_btree_test},
         BTreeMap, MINIMUM_PAGE_SIZE,
     },
     storable::Blob,
@@ -782,7 +782,7 @@ fn remove_many_does_not_leak_memory(
     assert_eq!(btree.allocator.num_allocated_chunks(), 0);
 }
 
-fn bound(kind: u8, key: u64) -> Bound<u64> {
+fn bound<T>(kind: u8, key: T) -> Bound<T> {
     match kind % 3 {
         0 => Bound::Included(key),
         1 => Bound::Excluded(key),
@@ -790,91 +790,134 @@ fn bound(kind: u8, key: u64) -> Bound<u64> {
     }
 }
 
-// `remove_range` must remove exactly the lowest `max` keys of the range, as removing each of
-// them in turn would, whatever bounds the range has and whatever the node cache is doing.
-#[proptest(cases = 40)]
-fn remove_range_removes_the_lowest_keys_of_the_range(
-    #[strategy(pvec(0..2_000u64, 0..2_000))] existing: Vec<u64>,
-    #[strategy(0..2_100u64)] start: u64,
-    #[strategy(0..2_100u64)] end: u64,
-    start_kind: u8,
-    end_kind: u8,
-    #[strategy(prop_oneof![0..50u64, Just(u64::MAX), 0..2_000u64])] max: u64,
-) {
-    let range = (bound(start_kind, start), bound(end_kind, end));
-    // `std` panics on a range that ends before it starts; ours simply holds no keys.
-    prop_assume!(match range {
-        (Bound::Included(s), Bound::Included(e)) => s <= e,
+/// One `remove_range` call: its start and end keys, the kind of each bound (see [`bound`]),
+/// and `max`.
+type RangeCall<T> = (T, T, u8, u8, u64);
+
+/// Whether `std` accepts the range: it panics on one that ends before it starts, where
+/// `remove_range` simply finds no keys (tested in `tests.rs`).
+fn std_accepts<T: Ord>(range: &(Bound<T>, Bound<T>)) -> bool {
+    match range {
         (Bound::Unbounded, _) | (_, Bound::Unbounded) => true,
         (Bound::Excluded(s), Bound::Excluded(e)) => s < e,
-        (Bound::Included(s), Bound::Excluded(e)) | (Bound::Excluded(s), Bound::Included(e)) => {
+        (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e)) => {
             s <= e
         }
-    });
-
-    for cache_slots in [0usize, 1, 16] {
-        let mut expected: StdBTreeMap<u64, u64> = existing.iter().map(|k| (*k, *k)).collect();
-        let mut actual: BTreeMap<u64, u64, _> =
-            BTreeMap::new(make_memory()).with_node_cache(cache_slots);
-        actual.insert_many(expected.iter().map(|(k, v)| (*k, *v)));
-
-        let doomed: Vec<u64> = expected
-            .range(range)
-            .map(|(k, _)| *k)
-            .take(usize::try_from(max).unwrap_or(usize::MAX))
-            .collect();
-        for key in &doomed {
-            expected.remove(key);
-        }
-
-        let removed = actual.remove_range(range, max);
-
-        prop_assert_eq!(removed as usize, doomed.len(), "cache {}", cache_slots);
-        prop_assert_eq!(actual.len() as usize, expected.len());
-        let actual_entries: Vec<_> = actual.iter().map(|e| (*e.key(), e.value())).collect();
-        let expected_entries: Vec<_> = expected.into_iter().collect();
-        prop_assert_eq!(actual_entries, expected_entries, "cache {}", cache_slots);
     }
 }
 
-// Variable-length keys and values exercise V2 overflow pages, and `run_btree_test` covers
-// the V1 and V1-migrated-to-V2 layouts too.
+/// Applies `remove_range` to both maps: to `expected` by removing the range's lowest `max`
+/// keys one by one. Asserts the count and the whole tree after the call.
+fn remove_range_on_both<K, V, M>(
+    actual: &mut BTreeMap<K, V, M>,
+    expected: &mut StdBTreeMap<K, V>,
+    range: (Bound<K>, Bound<K>),
+    max: u64,
+) -> Result<(), TestCaseError>
+where
+    K: crate::Storable + Ord + Clone + std::fmt::Debug,
+    V: crate::Storable + Clone + PartialEq + std::fmt::Debug,
+    M: Memory,
+{
+    let doomed: Vec<K> = expected
+        .range(range.clone())
+        .map(|(k, _)| k.clone())
+        .take(usize::try_from(max).unwrap_or(usize::MAX))
+        .collect();
+    for key in &doomed {
+        expected.remove(key);
+    }
+
+    let removed = actual.remove_range(range, max);
+
+    prop_assert_eq!(removed as usize, doomed.len());
+    assert_btree_invariants(actual, "after remove_range");
+    prop_assert_eq!(actual.len() as usize, expected.len());
+    let actual_entries: Vec<_> = actual
+        .iter()
+        .map(|e| (e.key().clone(), e.value()))
+        .collect();
+    let expected_entries: Vec<_> = expected
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    prop_assert_eq!(actual_entries, expected_entries);
+    Ok(())
+}
+
+// `remove_range` must remove exactly the lowest `max` keys of the range, as removing each of
+// them in turn would, and leave a valid B-tree, whatever bounds the range has, whatever the
+// node cache is doing, on V1 and V2 alike. Several calls in a row, as a job clearing a
+// range batch by batch makes them, and what the batches leave is reloaded from memory.
+#[proptest(cases = 30)]
+fn remove_range_removes_the_lowest_keys_of_the_range(
+    #[strategy(pvec(0..2_000u64, 0..2_000))] existing: Vec<u64>,
+    #[strategy(pvec((0..2_100u64, 0..2_100u64, 0..3u8, 0..3u8, prop_oneof![0..50u64, Just(u64::MAX), 0..2_000u64]), 1..5))]
+    calls: Vec<RangeCall<u64>>,
+) {
+    for cache_slots in [0usize, 1, 16] {
+        // `run_btree_test` drops what the closure returns, so a failure has to panic.
+        run_btree_test(|map| {
+            (|| -> Result<(), TestCaseError> {
+                let mut actual = map.with_node_cache(cache_slots);
+                let mut expected: StdBTreeMap<u64, u64> =
+                    existing.iter().map(|k| (*k, *k)).collect();
+                actual.insert_many(expected.iter().map(|(k, v)| (*k, *v)));
+
+                for &(start, end, start_kind, end_kind, max) in &calls {
+                    let range = (bound(start_kind, start), bound(end_kind, end));
+                    if std_accepts(&range) {
+                        remove_range_on_both(&mut actual, &mut expected, range, max)?;
+                    }
+                }
+
+                let reloaded: BTreeMap<u64, u64, _> = BTreeMap::load(actual.into_memory());
+                assert_btree_invariants(&reloaded, "reloaded");
+                let reloaded_entries: Vec<_> =
+                    reloaded.iter().map(|e| (*e.key(), e.value())).collect();
+                prop_assert_eq!(reloaded_entries, expected.into_iter().collect::<Vec<_>>());
+                Ok(())
+            })()
+            .unwrap()
+        });
+    }
+}
+
+// Variable-length keys and values exercise V2 overflow pages. After the batches, draining
+// the rest of the map has to return every chunk: nothing `remove_range` merges away or
+// empties may leak.
 #[proptest(cases = 20)]
 fn remove_range_removes_the_lowest_keys_of_the_range_unbounded(
     #[strategy(pvec((pvec(0..8u8, 0..6), pvec(0..255u8, 0..300)), 0..300))] existing: Vec<(
         Vec<u8>,
         Vec<u8>,
     )>,
-    #[strategy(pvec(0..8u8, 0..6))] start: Vec<u8>,
-    #[strategy(pvec(0..8u8, 0..6))] end: Vec<u8>,
-    #[strategy(0..100u64)] max: u64,
+    #[strategy(pvec((pvec(0..8u8, 0..6), pvec(0..8u8, 0..6), 0..3u8, 0..3u8, 0..100u64), 1..5))]
+    calls: Vec<RangeCall<Vec<u8>>>,
 ) {
-    prop_assume!(start <= end);
     run_btree_test(|mut actual| {
-        let mut expected = StdBTreeMap::new();
-        for (key, value) in existing.clone() {
-            actual.insert(key.clone(), value.clone());
-            expected.insert(key, value);
-        }
-        let doomed: Vec<Vec<u8>> = expected
-            .range(start.clone()..=end.clone())
-            .map(|(k, _)| k.clone())
-            .take(max as usize)
-            .collect();
-        for key in &doomed {
-            expected.remove(key);
-        }
+        (|| -> Result<(), TestCaseError> {
+            let mut expected = StdBTreeMap::new();
+            for (key, value) in existing.clone() {
+                actual.insert(key.clone(), value.clone());
+                expected.insert(key, value);
+            }
 
-        let removed = actual.remove_range(start.clone()..=end.clone(), max);
+            for (start, end, start_kind, end_kind, max) in calls.clone() {
+                let range = (bound(start_kind, start), bound(end_kind, end));
+                if std_accepts(&range) {
+                    remove_range_on_both(&mut actual, &mut expected, range, max)?;
+                }
+            }
 
-        prop_assert_eq!(removed as usize, doomed.len());
-        let actual_entries: Vec<_> = actual
-            .iter()
-            .map(|e| (e.key().clone(), e.value()))
-            .collect();
-        let expected_entries: Vec<_> = expected.into_iter().collect();
-        prop_assert_eq!(actual_entries, expected_entries);
-        Ok(())
+            for key in expected.keys() {
+                prop_assert!(actual.remove(key).is_some());
+            }
+            prop_assert!(actual.is_empty());
+            prop_assert_eq!(actual.allocator.num_allocated_chunks(), 0);
+            Ok(())
+        })()
+        .unwrap()
     });
 }
 
