@@ -1773,4 +1773,77 @@ pub fn btreemap_v2_remove_many_spread_u64_u64() -> BenchResult {
     })
 }
 
+// Range removal. Each `remove_range` benchmark has a `remove_collected` counterpart that
+// does what a caller without `remove_range` has to: collect the range's keys, then hand them
+// to `remove_many`. The run is the one the `remove_many_run` benchmark removes.
+#[bench(raw)]
+pub fn btreemap_v2_remove_collected_run_u64_u64() -> BenchResult {
+    let mut btree = sequential_map(100_000);
+    bench_fn(|| {
+        let keys: Vec<u64> = btree.keys_range(45_000..55_000u64).collect();
+        btree.remove_many(keys);
+    })
+}
+
+#[bench(raw)]
+pub fn btreemap_v2_remove_range_run_u64_u64() -> BenchResult {
+    let mut btree = sequential_map(100_000);
+    bench_fn(|| {
+        btree.remove_range(45_000..55_000u64, u64::MAX);
+    })
+}
+
+// The same run cleared 500 keys at a time, as a background job spreading the work over
+// many messages would.
+#[bench(raw)]
+pub fn btreemap_v2_remove_collected_run_batched_u64_u64() -> BenchResult {
+    let mut btree = sequential_map(100_000);
+    bench_fn(|| loop {
+        let keys: Vec<u64> = btree.keys_range(45_000..55_000u64).take(500).collect();
+        if keys.is_empty() {
+            break;
+        }
+        btree.remove_many(keys);
+    })
+}
+
+#[bench(raw)]
+pub fn btreemap_v2_remove_range_run_batched_u64_u64() -> BenchResult {
+    let mut btree = sequential_map(100_000);
+    bench_fn(|| while btree.remove_range(45_000..55_000u64, 500) > 0 {})
+}
+
+// Blob keys and values: reading a key costs a copy out of stable memory, and a value larger
+// than the page spills into overflow pages.
+fn sequential_blob_map(count: u64) -> BTreeMap<Blob<16>, Blob<64>, DefaultMemoryImpl> {
+    let mut btree = BTreeMap::new(DefaultMemoryImpl::default());
+    btree.insert_many((0..count).map(|i| (blob_key(i), Blob::try_from(&[0u8; 64][..]).unwrap())));
+    btree
+}
+
+fn blob_key(i: u64) -> Blob<16> {
+    let mut bytes = [0u8; 16];
+    bytes[8..].copy_from_slice(&i.to_be_bytes());
+    Blob::try_from(&bytes[..]).unwrap()
+}
+
+#[bench(raw)]
+pub fn btreemap_v2_remove_collected_run_blob16_blob64() -> BenchResult {
+    let mut btree = sequential_blob_map(100_000);
+    bench_fn(|| {
+        let keys: Vec<_> = btree
+            .keys_range(blob_key(45_000)..blob_key(55_000))
+            .collect();
+        btree.remove_many(keys);
+    })
+}
+
+#[bench(raw)]
+pub fn btreemap_v2_remove_range_run_blob16_blob64() -> BenchResult {
+    let mut btree = sequential_blob_map(100_000);
+    bench_fn(|| {
+        btree.remove_range(blob_key(45_000)..blob_key(55_000), u64::MAX);
+    })
+}
+
 fn main() {}

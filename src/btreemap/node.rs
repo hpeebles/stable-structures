@@ -324,6 +324,11 @@ impl<K: Storable + Ord + Clone> Node<K> {
         self.entries.remove(idx);
     }
 
+    /// Removes the entries in `range` of indexes, discarding them without reading them.
+    pub fn discard_entries(&mut self, range: core::ops::Range<usize>) {
+        self.entries.drain(range);
+    }
+
     /// Adds a new entry at the back of the node.
     pub fn push_entry(&mut self, (key, value): Entry<K>) {
         self.entries

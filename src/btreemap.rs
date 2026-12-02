@@ -1415,6 +1415,69 @@ where
         // along with the header. That is what completes the batch.
     }
 
+    /// Removes the first `max` keys of `key_range`, or all of them if there are fewer, and
+    /// returns how many were removed. Pass `u64::MAX` to clear the whole range.
+    ///
+    /// This is [`remove_many`](Self::remove_many) without the keys to name: the map finds
+    /// them as it goes, from where the batch already is. The run of keys a leaf holds goes
+    /// in one step rather than one search per key, and a leaf whose every key is in the
+    /// range has them dropped without reading them, so the keys are read only at the two
+    /// ends of the range. Clearing a range therefore costs about what reading it would,
+    /// where collecting its keys and then removing them costs both. The values removed are
+    /// never read.
+    ///
+    /// A range that starts at an included key needs nothing more. One that starts at an
+    /// excluded key, or is unbounded below, first looks up its first key.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use ic_stable_structures::{BTreeMap, DefaultMemoryImpl};
+    ///
+    /// let mut map: BTreeMap<u64, u64, _> = BTreeMap::new(DefaultMemoryImpl::default());
+    /// map.insert_many((0..1_000).map(|i| (i, i * 2)));
+    ///
+    /// // A batch of at most 100 keys from the range, lowest first.
+    /// assert_eq!(map.remove_range(200..500, 100), 100);
+    /// assert_eq!(map.get(&299), None);
+    /// assert_eq!(map.get(&300), Some(600));
+    ///
+    /// // The rest of it.
+    /// assert_eq!(map.remove_range(200..500, u64::MAX), 200);
+    /// assert_eq!(map.len(), 700);
+    /// ```
+    pub fn remove_range(&mut self, key_range: impl RangeBounds<K>, max: u64) -> u64 {
+        let start = match key_range.start_bound() {
+            Bound::Included(start) => start.clone(),
+            Bound::Excluded(_) | Bound::Unbounded => {
+                let first = self
+                    .keys_range((
+                        key_range.start_bound().cloned(),
+                        key_range.end_bound().cloned(),
+                    ))
+                    .next();
+                match first {
+                    Some(first) => first,
+                    None => return 0,
+                }
+            }
+        };
+
+        let mut batch = Batch::new(self);
+        let mut removed = 0;
+        while removed < max {
+            let step = batch.remove_range_step(&start, key_range.end_bound(), max - removed);
+            #[cfg(test)]
+            batch.assert_invariants();
+            if step == 0 {
+                break;
+            }
+            removed += step;
+        }
+        // Dropping `batch` puts right and writes out the path it is still holding.
+        removed
+    }
+
     /// Removes and returns the last element in the map. The key of this element is the maximum key that was in the map
     pub fn pop_last(&mut self) -> Option<(K, V)> {
         if self.root_addr == NULL {

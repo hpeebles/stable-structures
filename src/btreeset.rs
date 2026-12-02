@@ -469,6 +469,25 @@ where
         self.map.remove_many(keys);
     }
 
+    /// Removes the first `max` keys of `key_range`, or all of them if there are fewer, and
+    /// returns how many were removed. See [`BTreeMap::remove_range`] for the details.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use ic_stable_structures::{BTreeSet, DefaultMemoryImpl};
+    ///
+    /// let mut set: BTreeSet<u64, _> = BTreeSet::new(DefaultMemoryImpl::default());
+    /// set.insert_many(0..1_000);
+    ///
+    /// assert_eq!(set.remove_range(100..900, 50), 50);
+    /// assert_eq!(set.remove_range(100..900, u64::MAX), 750);
+    /// assert_eq!(set.len(), 200);
+    /// ```
+    pub fn remove_range(&mut self, key_range: impl RangeBounds<K>, max: u64) -> u64 {
+        self.map.remove_range(key_range, max)
+    }
+
     /// Removes and returns the last element in the set. The key of this element is the maximum key that was in the set.
     ///
     /// # Complexity

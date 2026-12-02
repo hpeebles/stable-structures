@@ -55,6 +55,7 @@ use crate::btreemap::node::{Node, NodeType};
 use crate::btreemap::path::{Batch, Position, Side, MIN_ENTRIES};
 use crate::types::NULL;
 use crate::{BTreeMap, Memory, Storable};
+use core::ops::Bound;
 
 impl<K, V, M> Batch<'_, K, V, M>
 where
@@ -63,33 +64,10 @@ where
     M: Memory,
 {
     pub(super) fn remove(&mut self, key: &K) {
-        // Drop back up the path until we reach a node that still covers this key.
-        while let Some(bottom) = self.path.last() {
-            let toward = match bottom.position(key) {
-                Position::Within => break,
-                // A separator this node takes a bound from can be removed from where the
-                // path already is.
-                Position::AtLower => return self.remove_adjacent_separator(Side::Left),
-                Position::AtUpper => return self.remove_adjacent_separator(Side::Right),
-                Position::Before => Side::Left,
-                Position::After => Side::Right,
-            };
-            if self.path.len() > 1 && bottom.node.entries_len() < MIN_ENTRIES {
-                // The leaf has to be put right before it leaves the path. Taking from the
-                // sibling the key lies towards often brings the key under the leaf, so
-                // the bounds are looked at again before anything is released.
-                self.fix_path(toward);
-                continue;
-            }
-            let level = self.path.pop().expect("just checked that one exists");
-            self.release(level);
-        }
-
-        if self.path.is_empty() {
-            if self.map.root_addr == NULL {
-                return;
-            }
-            self.push_root();
+        match self.climb_to(key) {
+            Climbed::Separator(side) => return self.remove_adjacent_separator(side),
+            Climbed::Empty => return,
+            Climbed::Covered => {}
         }
 
         loop {
@@ -111,6 +89,129 @@ where
                 (NodeType::Internal, Err(idx)) => self.push_child(idx),
             }
         }
+    }
+
+    /// Removes the keys at the start of what is left of a range, as many as follow one
+    /// another where the path leads, and returns how many went: none once the range is
+    /// empty.
+    ///
+    /// `start` is the range's lower bound, inclusive. Every key below it is outside the
+    /// range, and every key above it that was in the range is still there, so the first key
+    /// at or above `start` is the next to go whether or not `start` itself was ever in the
+    /// map. That key is either in the held leaf or the separator just above it: the leaf's
+    /// keys go together, up to `max` and the end of the range, and a separator goes on its
+    /// own. A leaf whose upper bound is still in the range holds nothing beyond its end, so
+    /// its keys are dropped without being read.
+    pub(super) fn remove_range_step(&mut self, start: &K, end: Bound<&K>, max: u64) -> u64 {
+        let within_end = |key: &K| match end {
+            Bound::Included(end) => key <= end,
+            Bound::Excluded(end) => key < end,
+            Bound::Unbounded => true,
+        };
+
+        match self.climb_to(start) {
+            Climbed::Separator(side) => {
+                if !within_end(start) {
+                    return 0;
+                }
+                self.remove_adjacent_separator(side);
+                return 1;
+            }
+            Climbed::Empty => return 0,
+            Climbed::Covered => {}
+        }
+
+        loop {
+            let bottom = self.path.last().expect("the path always holds a root here");
+            let memory = self.map.memory();
+            match bottom.node.node_type() {
+                NodeType::Internal => match bottom.node.search(start, memory) {
+                    Ok(idx) => {
+                        if !within_end(start) {
+                            return 0;
+                        }
+                        self.remove_from_internal(idx);
+                        return 1;
+                    }
+                    Err(idx) => self.push_child(idx),
+                },
+                NodeType::Leaf => {
+                    let len = bottom.node.entries_len();
+                    // Past the first leaf of a range, the run starts at the front.
+                    let from = if len > 0 && start <= bottom.node.key(0, memory) {
+                        0
+                    } else {
+                        match bottom.node.search(start, memory) {
+                            Ok(idx) | Err(idx) => idx,
+                        }
+                    };
+                    if from == len {
+                        return match &bottom.upper {
+                            Some(upper) if within_end(upper) => {
+                                self.remove_adjacent_separator(Side::Right);
+                                1
+                            }
+                            _ => 0,
+                        };
+                    }
+
+                    let room = (len - from).min(usize::try_from(max).unwrap_or(usize::MAX));
+                    let whole_leaf = match &bottom.upper {
+                        Some(upper) => within_end(upper),
+                        None => matches!(end, Bound::Unbounded),
+                    };
+                    let count = if whole_leaf {
+                        room
+                    } else {
+                        (from..from + room)
+                            .take_while(|&idx| within_end(bottom.node.key(idx, memory)))
+                            .count()
+                    };
+                    if count == 0 {
+                        return 0;
+                    }
+
+                    let leaf = self.path.last_mut().expect("checked above");
+                    leaf.node.discard_entries(from..from + count);
+                    leaf.dirty = true;
+                    self.map.length -= count as u64;
+                    self.header_dirty = true;
+                    return count as u64;
+                }
+            }
+        }
+    }
+
+    /// Drops back up the path until it reaches a node that covers `key`, putting right a
+    /// leaf that has to leave the path under the minimum, and descends to the root if the
+    /// path was empty.
+    fn climb_to(&mut self, key: &K) -> Climbed {
+        while let Some(bottom) = self.path.last() {
+            let toward = match bottom.position(key) {
+                Position::Within => return Climbed::Covered,
+                // A separator this node takes a bound from can be removed from where the
+                // path already is.
+                Position::AtLower => return Climbed::Separator(Side::Left),
+                Position::AtUpper => return Climbed::Separator(Side::Right),
+                Position::Before => Side::Left,
+                Position::After => Side::Right,
+            };
+            if self.path.len() > 1 && bottom.node.entries_len() < MIN_ENTRIES {
+                // The leaf has to be put right before it leaves the path. Taking from the
+                // sibling the key lies towards often brings the key under the leaf, so
+                // the bounds are looked at again before anything is released.
+                self.fix_path(toward);
+                continue;
+            }
+            let level = self.path.pop().expect("just checked that one exists");
+            self.release(level);
+        }
+
+        if self.map.root_addr == NULL {
+            return Climbed::Empty;
+        }
+        self.push_root();
+        Climbed::Covered
     }
 
     fn removed_one(&mut self) {
@@ -378,6 +479,16 @@ where
 
         moved
     }
+}
+
+/// Where [`Batch::climb_to`] left the path.
+enum Climbed {
+    /// The bottom of the path covers the key.
+    Covered,
+    /// The key is the separator on this side of the bottom of the path.
+    Separator(Side),
+    /// The map is empty, so there is no path.
+    Empty,
 }
 
 /// What a rebalance did to the position of `node`'s children.
